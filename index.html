@@ -18,6 +18,17 @@
   --up:#2ecc71; --down:#ff5b5b; --accent:#4aa3ff; --warn:#f5a623; --tabs:56px;
 }
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+/* прокрутка: тонкая, тёмная, почти невидимая — заметнее при наведении */
+:root{color-scheme:dark;--sb:rgba(139,149,165,.28);--sb2:rgba(139,149,165,.6)}
+*{scrollbar-width:thin;scrollbar-color:var(--sb) transparent}
+*:hover{scrollbar-color:var(--sb2) transparent}
+@supports not (scrollbar-color:auto){
+  ::-webkit-scrollbar{width:6px;height:6px}
+  ::-webkit-scrollbar-track{background:transparent}
+  ::-webkit-scrollbar-thumb{background:var(--sb);border-radius:6px}
+  ::-webkit-scrollbar-thumb:hover{background:var(--sb2)}
+  ::-webkit-scrollbar-corner{background:transparent}
+}
 html,body{margin:0;height:100%;background:var(--bg);color:var(--text);
   font:14px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,system-ui,sans-serif;overscroll-behavior:none}
 button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
@@ -91,12 +102,13 @@ header{display:flex;align-items:center;gap:10px;padding:8px 12px 4px}
   #main{padding-bottom:0}
   #side{position:relative;width:var(--side-w,300px);flex:none;flex-direction:column-reverse;border-top:0;border-left:1px solid var(--line)}
   #panel{display:block!important;flex:1;height:auto}
-  #tabs{height:48px;padding-bottom:0;border-bottom:1px solid var(--line)}
+  #tabs{padding-bottom:0;border-bottom:1px solid var(--line)}
   /* вкладка «Сигналы»: панель вдвое уже, вкладки в два ряда, график шире */
   #side.narrow{width:var(--side-w,200px)}
   #split{display:block}
-  #side.narrow #tabs{flex-wrap:wrap;height:auto;overflow:visible}
-  #side.narrow #tabs button{flex:1 0 auto;height:34px;font-size:11px;padding:0 6px;gap:3px}
+  #tabs{flex-wrap:wrap;height:auto;overflow:visible}
+  #tabs button{flex:1 0 auto;height:34px;font-size:12px;padding:0 8px;gap:4px}
+  #side.narrow #tabs button{font-size:11px;padding:0 6px;gap:3px}
   #side.narrow #tabs b:not(.hot){display:none}
   #side.narrow #panel{padding:10px 8px 14px}
 }

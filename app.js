@@ -567,10 +567,16 @@ function autoEnsureModel() {
   if (key !== autoKey) { autoModel = Auto.build(s, autoCfg()); autoKey = key; }
   return autoModel;
 }
+// число во вкладке «Линии»: свои линии и плотности плюс автоуровни
+function updateLineCount() {
+  const own = levels.filter(l => !isTaken(l)).length, auto = settings.autoOn ? autoLevels.length : 0, el = $('#lineCount');
+  if (el) { el.textContent = own + auto; el.title = 'свои ' + own + ' + авто ' + auto; }
+}
 function renderAutoLines() {
   if (typeof candleSeries === 'undefined' || !candleSeries) return;
   autoLineObjs.forEach(h => { try { candleSeries.removePriceLine(h); } catch (e) { /* уже нет */ } });
   autoLineObjs = [];
+  updateLineCount();
   if (!settings.autoOn) return;
   autoLevels.forEach(l => {
     const r = roleOf(l);
@@ -626,7 +632,7 @@ function renderLines() {
     // диапазон плотности: две границы тонкими линиями + заливка между ними (ZonesPrimitive)
     lineObjs.set(l.id, z.hi > z.lo ? [mk(z.hi, s.title, 1), mk(z.lo, '', 1)] : [mk(l.price, s.title, s.lineWidth)]);
   });
-  $('#lineCount').textContent = levels.filter(l => !isTaken(l)).length;
+  updateLineCount();
   if (zones) zones.update();
   renderAutoLines();
   renderPaperLines(true);
@@ -991,7 +997,7 @@ function evaluateAll() {
     if (!d || !d.ind) continue;
     let sigs = Core.evaluate(t.id, d.candles, d.ind, eff, settings);
     const st = sigState[t.id] || (sigState[t.id] = { active: new Set(), firedCandle: new Map(), firedEver: new Set() });
-    let fresh = Core.diffSignals(st, sigs);
+    let fresh = Core.diffSignals(st, sigs, { now: Date.now() / 1000, quiet: t.sec });   // повтор того же сигнала — не раньше чем через свечу его ТФ
     // одна сделка на ТФ: пока она открыта, чужие сигналы не открываем и не показываем
     const open = openTradeOf(t.id), first = seeded.has(t.id);
     // сигналы «один раз» (вынос плотности), которые не стали сделкой, возвращаем в «неотработанные», чтобы не потерять их навсегда
@@ -1116,7 +1122,7 @@ async function tgSend(text, force) {
 }
 // Что уходит в Telegram: снос плотности (снята + вынос с возвратом), сигнал у линии при K ≥ tgKHi (шорт) / ≤ tgKLo (лонг), сильные сквизы.
 // Остальные сигналы (в том числе «к плотности») остаются в приложении; их можно включить переключателем «Остальные».
-const tgSent = new Set(), tgOnce = new Set(), tgSq = new Set();   // что уже отправлено (для «один раз» и сквизов — навсегда, для остальных — пока сигнал активен)
+const tgSent = new Map(), tgOnce = new Set(), tgSq = new Set();   // уже отправленное: сигналы — ключ → когда последний раз были живы; «один раз» и сквизы — навсегда
 const capSet = (s, n) => { while (s.size > n) s.delete(s.values().next().value); };
 function tgPass(s) {
   if (s.kind !== 'signal') return false;
@@ -1126,18 +1132,26 @@ function tgPass(s) {
   else if (s.levelType === 'support' || s.levelType === 'resistance') ok = !!settings.tgStoch && (s.dir === 'short' ? s.k >= settings.tgKHi : s.k <= settings.tgKLo);
   return ok || !!settings.tgOther;
 }
+// Сигнал уходит в Telegram один раз. Повтор того же сигнала возможен, только если он пропадал не меньше свечи своего ТФ
+// (мигание около порога не даёт новых сообщений). Свечи ТФ: 15м — 15 минут, 1ч — час и т.д.
+const tgQuietMs = (key) => { const t = TF[String(key).split('|')[0]]; return (t ? t.sec : 900) * 1000; };
 function tgScan(all, silent) {
-  const sigs = all.filter(s => s.kind === 'signal');
+  const sigs = all.filter(s => s.kind === 'signal'), now = Date.now();
   const alive = new Set(sigs.map(s => s.stateKey));
-  tgSent.forEach(k => { if (!alive.has(k)) tgSent.delete(k); });   // сигнал погас: при повторе отправим снова
   const out = [];
   sigs.forEach(s => {
+    if (s.once) {
+      if (tgOnce.has(s.stateKey) || !tgPass(s)) return;
+      tgOnce.add(s.stateKey);
+      if (!silent.has(s.tf)) out.push(s);
+      return;
+    }
+    if (tgSent.has(s.stateKey)) { tgSent.set(s.stateKey, now); return; }   // уже слали: пока сигнал жив или мигает, не повторяем
     if (!tgPass(s)) return;
-    const set = s.once ? tgOnce : tgSent;
-    if (set.has(s.stateKey)) return;
-    set.add(s.stateKey);
+    tgSent.set(s.stateKey, now);
     if (!silent.has(s.tf)) out.push(s);
   });
+  tgSent.forEach((t, k) => { if (!alive.has(k) && now - t >= tgQuietMs(k)) tgSent.delete(k); });   // сигнала нет дольше свечи ТФ: можно слать снова
   capSet(tgOnce, 500);
   if (!out.length || !settings.tgOn) return;
   const tfs = out.map(s => TF[s.tf].label).join(', ');
@@ -1234,11 +1248,31 @@ const isDesktop = () => matchMedia('(min-width:980px)').matches;
 let lastPanelHtml = '';
 let panelBusyUntil = 0;   // пока палец на панели, не перерисовываем её, чтобы не потерять тап
 
+// ширина правой панели на ПК: у вкладки «Сигналы» своя (уже), у остальных общая; границу можно тянуть, значения запоминаются
+const sideW = Object.assign({ signals: 200, other: 300 }, LS.get('sideW', {}) || {});
+function applySideW() {
+  const side = $('#side');
+  if (side) side.style.setProperty('--side-w', (tab === 'signals' ? sideW.signals : sideW.other) + 'px');
+}
+function bindSplit() {
+  const sp = $('#split');
+  if (!sp) return;
+  sp.addEventListener('pointerdown', (e) => {
+    e.preventDefault(); sp.setPointerCapture(e.pointerId); sp.classList.add('drag');
+    const key = tab === 'signals' ? 'signals' : 'other';
+    const move = (ev) => { sideW[key] = Math.round(Math.min(700, Math.max(160, window.innerWidth - ev.clientX))); applySideW(); };
+    const up = () => { sp.classList.remove('drag'); sp.removeEventListener('pointermove', move); sp.removeEventListener('pointerup', up); sp.removeEventListener('pointercancel', up); LS.set('sideW', sideW); };
+    sp.addEventListener('pointermove', move); sp.addEventListener('pointerup', up); sp.addEventListener('pointercancel', up);
+  });
+  sp.addEventListener('dblclick', () => { sideW[tab === 'signals' ? 'signals' : 'other'] = tab === 'signals' ? 200 : 300; applySideW(); LS.set('sideW', sideW); });
+}
 function setTab(t) {
   const side = $('#side');
   if (!isDesktop() && tab === t && side.classList.contains('open')) { side.classList.remove('open'); $$('#tabs button').forEach(b => b.classList.remove('on')); return; }
   tab = t;
   side.classList.add('open');
+  side.classList.toggle('narrow', t === 'signals');   // на ПК вкладка «Сигналы» уже остальных, график шире
+  applySideW();
   $$('#tabs button').forEach(b => b.classList.toggle('on', b.dataset.tab === t));
   renderPanel(true);
 }
@@ -1269,10 +1303,39 @@ const lvlPriceTxt = (l, short) => {
 };
 const distTo = (l, p) => { const z = Core.zoneOf(l); return p < z.lo ? z.lo - p : p > z.hi ? p - z.hi : 0; };
 
+const isAutoLvl = (l) => String(l.id).indexOf('auto|') === 0;
+function tfTableHtml() {
+  let h = '';
+  const cmp = isDesktop();   // на ПК вкладка «Сигналы» узкая: ближний уровень уходит второй строкой
+  h += '<h3>Таймфреймы</h3><table>' + (cmp ? '<tr><th>ТФ<th>K<th>D<th></tr>' : '<tr><th>ТФ<th>K<th>D<th>Ближайший уровень<th></tr>');
+  TFS.forEach(t => {
+    const d = data[t.id];
+    if (!d || !d.ind) { h += '<tr><td>' + t.label + '<td colspan="4" class="muted">нет данных</tr>'; return; }
+    const n = d.candles.length - 1;
+    const k = d.ind.k[n], dv = d.ind.d[n], a = d.ind.atr[n], p = d.candles[n].close;
+    const kc = k >= settings.overbought ? 'ob' : k <= settings.oversold ? 'os' : '';
+    let near = '<span class="muted">—</span>';
+    const lv = levels.filter(l => !isTaken(l)).concat(settings.autoOn ? autoLevels : []);   // автоуровни тоже считаются
+    if (lv.length && Number.isFinite(a)) {
+      let best = null;
+      lv.forEach(l => { const dist = distTo(l, p); if (!best || dist < best.dist) best = { l, dist }; });
+      near = lvlName(best.l) + (isAutoLvl(best.l) ? ' авто' : '') + ' ' + lvlPriceTxt(best.l, true).replace(' – ', '–') + ' <span class="muted">· ' + (best.dist === 0 && isZone(best.l) ? 'внутри' :(best.dist / a).toFixed(1) + ' ATR') + '</span>';
+    }
+    const mine = activeSignals.filter(s => s.tf === t.id);
+    const sg = mine.find(s => s.kind === 'signal');
+    const mark = sg ? '<span class="badge ' + sg.dir + '">' + (sg.dir === 'long' ? '▲' : '▼') + '</span>' : (mine.length ? '<span class="badge warn">!</span>' : '');
+    const cur = t.id === currentTf ? ' cur' : '';
+    if (cmp) h += '<tr data-tf="' + t.id + '" class="' + cur + '"><td><b>' + t.label + '</b><td class="' + kc + '">' + fmtK(k) + '<td>' + fmtK(dv) + '<td>' + mark + '</tr><tr class="sub' + cur + '" data-tf="' + t.id + '"><td colspan="4" class="small">' + near + '</tr>';
+    else h += '<tr data-tf="' + t.id + '"' + (cur ? ' class="cur"' : '') + '><td><b>' + t.label + '</b><td class="' + kc + '">' + fmtK(k) + '<td>' + fmtK(dv) + '<td class="small">' + near + '<td>' + mark + '</tr>';
+  });
+  h += '</table>';
+  return h;
+}
+
 function viewSignals() {
   const conf = confluence();
   const cur = activeSignals.slice().sort(tfSort);
-  let h = '';
+  let h = tfTableHtml();   // таймфреймы всегда первыми
   const ots = trades.filter(t => t.st === 'open');
   if (ots.length) {
     h += '<h3>Открытые сделки</h3>';
@@ -1287,25 +1350,6 @@ function viewSignals() {
       (n > 1 ? '<span class="badge">×' + n + ' ТФ</span>' : '') + '<span class="muted small right">K ' + fmtK(s.k) + '</span></div><div class="small">' + esc(s.text) + '</div>' +
       (s.kind === 'signal' ? '<div class="small muted">' + sigTimeTxt(s) + sigStatusHtml(s) + '</div><button class="btn" data-act="payFromSig" data-sk="' + esc(s.stateKey) + '" data-tf="' + s.tf + '" style="margin-top:6px;padding:5px 10px">⚡ Войти в сделку</button>' : '') + '</div>';
   });
-  h += '<h3>Таймфреймы</h3><table><tr><th>ТФ<th>K<th>D<th>Ближайший уровень<th></tr>';
-  TFS.forEach(t => {
-    const d = data[t.id];
-    if (!d || !d.ind) { h += '<tr><td>' + t.label + '<td colspan="4" class="muted">нет данных</tr>'; return; }
-    const n = d.candles.length - 1;
-    const k = d.ind.k[n], dv = d.ind.d[n], a = d.ind.atr[n], p = d.candles[n].close;
-    const kc = k >= settings.overbought ? 'ob' : k <= settings.oversold ? 'os' : '';
-    let near = '<span class="muted">—</span>';
-    if (levels.some(l => !isTaken(l)) && Number.isFinite(a)) {
-      let best = null;
-      levels.filter(l => !isTaken(l)).forEach(l => { const dist = distTo(l, p); if (!best || dist < best.dist) best = { l, dist }; });
-      near = lvlName(best.l) + ' ' + lvlPriceTxt(best.l, true).replace(' – ', '–') + ' <span class="muted">· ' + (best.dist === 0 && isZone(best.l) ? 'внутри' :(best.dist / a).toFixed(1) + ' ATR') + '</span>';
-    }
-    const mine = activeSignals.filter(s => s.tf === t.id);
-    const sg = mine.find(s => s.kind === 'signal');
-    const mark = sg ? '<span class="badge ' + sg.dir + '">' + (sg.dir === 'long' ? '▲' : '▼') + '</span>' : (mine.length ? '<span class="badge warn">!</span>' : '');
-    h += '<tr data-tf="' + t.id + '"' + (t.id === currentTf ? ' class="cur"' : '') + '><td><b>' + t.label + '</b><td class="' + kc + '">' + fmtK(k) + '<td>' + fmtK(dv) + '<td class="small">' + near + '<td>' + mark + '</tr>';
-  });
-  h += '</table>';
   h += '<h3>История сигналов</h3>';
   const hist = history.filter(x => x.dir).slice(0, 40);
   if (!hist.length) h += '<div class="muted small">Пока пусто. Сигналы сохраняются на этом устройстве.</div>';
@@ -1318,7 +1362,7 @@ function viewSignals() {
 }
 
 function viewLines() {
-  let h = '<button class="btn primary full" data-act="addLine">＋ Добавить линию</button>' + (HAS_HEAT ? '<button class="btn full" data-act="heatOpen" style="margin-top:8px">Плотности из скриншота</button>' + heatStatusHtml() : '<div class="muted small" style="margin-top:6px;color:var(--down)">Файл heat.js не загружен: плотности из скриншота недоступны.</div>') + '<h3>Уровни и плотности</h3>';
+  let h = '<div class="muted small" style="margin-bottom:6px">Всего линий: <b>' + (levels.filter(l => !isTaken(l)).length + (settings.autoOn ? autoLevels.length : 0)) + '</b> (свои ' + levels.filter(l => !isTaken(l)).length + (settings.autoOn ? ', авто ' + autoLevels.length : '') + ')</div><button class="btn primary full" data-act="addLine">＋ Добавить линию</button>' + (HAS_HEAT ? '<button class="btn full" data-act="heatOpen" style="margin-top:8px">Плотности из скриншота</button>' + heatStatusHtml() : '<div class="muted small" style="margin-top:6px;color:var(--down)">Файл heat.js не загружен: плотности из скриншота недоступны.</div>') + '<h3>Уровни и плотности</h3>';
   if (!levels.length) h += '<div class="muted small">Линий пока нет. Добавьте уровень (поддержка или сопротивление определятся сами по положению цены) или плотность ликвидаций (смотрите на Coinglass, вводите цену вручную).</div>';
   const items = levels.filter(l => !isTaken(l)).map(l => ({ price: (l.price + (isZone(l) ? l.price2 : l.price)) / 2, l })).concat(lastPrice != null ? [{ price: lastPrice, now: true }] : []).sort((a, b) => b.price - a.price);
   const d = data[currentTf], atrv = d && d.ind ? d.ind.atr[d.candles.length - 1] : NaN;
@@ -1331,7 +1375,7 @@ function viewLines() {
     const pct = lastPrice ? sign * dist / lastPrice * 100 : NaN;
     const wTxt = isZone(l) ? 'ширина ' + fmtP(l.price2 - l.price) + (Number.isFinite(atrv) ? ' (' + ((l.price2 - l.price) / atrv).toFixed(1) + ' ATR)' : '') : '';
     h += '<div class="card"><div class="lvl"><span class="dot" style="background:' + col + '"></span><div><div class="p">' + lvlPriceTxt(l) + ' <span class="muted small">' + lvlName(l) + (l.volume ? ' · $' + l.volume + 'M' : '') + '</span></div>' +
-      '<div class="muted small">' + (l.type === 'liq' && l.t ? 'с ' + fmtDT(l.t) + ' · ' : '') + (isPartial(l) ? 'снята часть, осталось ' + fmtP(shownZone(l).lo) + ' – ' + fmtP(shownZone(l).hi) + ' · ' : '') + (dist === 0 && isZone(l) ? 'цена внутри зоны' : (Number.isFinite(pct) ? (pct >= 0 ? '+' : '') + pct.toFixed(2) + '%' : '') + (Number.isFinite(atrv) && lastPrice ? ' · ' + (dist / atrv).toFixed(1) + ' ATR' : '')) + (wTxt ? ' · ' + wTxt : '') + '</div></div>' +
+      '<div class="muted small">' + (l.type === 'liq' && l.t ? 'с ' + fmtDT(l.t) + ' · ' : '') + (isPartial(l) ? 'снята часть, осталось ' + fmtP(shownZone(l).lo) + ' – ' + fmtP(shownZone(l).hi) + ' · ' : '') + (dist === 0 && isZone(l) ? 'цена внутри зоны' : (Number.isFinite(pct) ? (Math.abs(pct) < 0.005 ? '0.00' : (pct >= 0 ? '+' : '') + pct.toFixed(2)) + '%' : '') + (Number.isFinite(atrv) && lastPrice ? ' · ' + (dist / atrv).toFixed(1) + ' ATR' : '')) + (wTxt ? ' · ' + wTxt : '') + '</div></div>' +
       '<span class="right"></span><button class="btn ico" data-edit="' + l.id + '">Изм.</button><button class="btn ico danger" data-del="' + l.id + '">✕</button></div></div>';
   });
   const taken = levels.filter(isTaken);
@@ -1349,7 +1393,7 @@ function viewLines() {
     autoLevels.slice().sort((a, b) => b.price - a.price).forEach(l => {
       const r = roleOf(l), dist = lastPrice ? (l.price - lastPrice) / lastPrice * 100 : NaN;
       h += '<div class="card"><div class="lvl"><span class="dot" style="background:rgba(110,170,255,.9)"></span><div><div class="p">' + fmtP(l.price) + ' <span class="muted small">' + (r === 'support' ? 'ПОДД' : r === 'resistance' ? 'СОПР' : 'УРОВЕНЬ') + ' · авто</span></div>' +
-        '<div class="muted small">экстремумов ' + l.n + ' · вес ' + l.score + (Number.isFinite(dist) ? ' · ' + (dist >= 0 ? '+' : '') + dist.toFixed(2) + '%' : '') + '</div></div></div></div>';
+        '<div class="muted small">экстремумов ' + l.n + ' · вес ' + l.score + (Number.isFinite(dist) ? ' · ' + (Math.abs(dist) < 0.005 ? '0.00' : (dist >= 0 ? '+' : '') + dist.toFixed(2)) + '%' : '') + '</div></div></div></div>';
     });
     h += '<div class="muted small">Строятся сами по экстремумам, не редактируются. Настройки → Автоуровни.</div>';
   }
@@ -2566,6 +2610,7 @@ function bindUI() {
   $('#hintCancel').addEventListener('click', () => { const p = placing; setPlacing(null); if (p && ms) drawModal(); });
   $('#btnAdd').addEventListener('click', () => openLevelModal(null));
   $('#btnTrade').addEventListener('click', () => payOpen());
+  bindSplit();
   bindPay();
   $('#panel').addEventListener('toggle', (e) => { const d = e.target; if (d && d.dataset && d.dataset.pid) { if (d.open) paperOpened.add(d.dataset.pid); else paperOpened.delete(d.dataset.pid); } }, true);
   $('#btnEdit').addEventListener('click', (e) => {

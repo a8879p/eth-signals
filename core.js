@@ -354,20 +354,30 @@
   }
 
   // Какие сигналы новые. state = {active:Set, firedCandle:Map, firedEver:Set}
-  function diffSignals(state, current) {
+  // opts (необязательно): {now, quiet} в секундах. Повтор того же сигнала возможен, только если он отсутствовал не меньше quiet
+  // (обычно длина свечи его ТФ): иначе сигнал, мигающий около порога, приходил бы снова и снова.
+  function diffSignals(state, current, opts) {
     const fresh = [];
     const nextActive = new Set();
+    const seen = state.lastSeen || (state.lastSeen = new Map());
     for (const s of current) {
       nextActive.add(s.stateKey);
       if (s.kind !== 'signal') continue;
       let isNew;
       if (s.once) isNew = !state.firedEver.has(s.stateKey);
-      else isNew = !state.active.has(s.stateKey) && state.firedCandle.get(s.stateKey) !== s.candleTime;
+      else {
+        isNew = !state.active.has(s.stateKey) && state.firedCandle.get(s.stateKey) !== s.candleTime;
+        if (isNew && opts && seen.has(s.stateKey) && opts.now - seen.get(s.stateKey) < opts.quiet) isNew = false;
+      }
       if (isNew) {
         fresh.push(s);
         state.firedEver.add(s.stateKey);
         state.firedCandle.set(s.stateKey, s.candleTime);
       }
+    }
+    if (opts) {
+      for (const s of current) seen.set(s.stateKey, opts.now);
+      if (seen.size > 300) for (const [k, t] of seen) if (opts.now - t > 172800) seen.delete(k);
     }
     state.active = nextActive;
     return fresh;
